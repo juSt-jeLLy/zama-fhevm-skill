@@ -1,0 +1,191 @@
+---
+description: Zama fhEVM testing rules — applies to test files. Covers Hardhat mock mode, encrypted input, decryption APIs, and common test patterns.
+globs: ["**/*.test.{ts,js}", "test/**/*.{ts,js}", "tests/**/*.{ts,js}"]
+---
+
+# fhEVM Testing Rules
+
+## Setup
+
+```bash
+npm install --save-dev @fhevm/hardhat-plugin chai@^4.2.0
+# ⚠️ chai@^4 ONLY — chai v5 is incompatible with @fhevm/hardhat-plugin
+```
+
+```typescript
+// hardhat.config.ts — @fhevm/hardhat-plugin MUST be the first import
+import "@fhevm/hardhat-plugin";
+import "@nomicfoundation/hardhat-ethers";
+import "@nomicfoundation/hardhat-chai-matchers";
+```
+
+## Hardhat Config for Tests
+
+```typescript
+// hardhat.config.ts
+import "@fhevm/hardhat-plugin"; // FIRST — required
+import { HardhatUserConfig } from "hardhat/config";
+
+const config: HardhatUserConfig = {
+    solidity: {
+        version: "0.8.28",
+        settings: {
+            evmVersion: "cancun", // REQUIRED
+            optimizer: { enabled: true, runs: 200 },
+        },
+    },
+    networks: {
+        sepolia: {
+            url: process.env.FHEVM_RPC_URL || "https://eth-sepolia.public.blastapi.io",
+            accounts: process.env.FHEVM_PRIVATE_KEY ? [process.env.FHEVM_PRIVATE_KEY] : [],
+        },
+    },
+};
+export default config;
+```
+
+> Set `FHEVM_PRIVATE_KEY` in your MCP server config `env` block — it auto-forwards to Hardhat. No `.env` file needed.
+
+## Test File Template
+
+```typescript
+import { expect } from "chai";
+import hre from "hardhat";
+import { FhevmType } from "@fhevm/hardhat-plugin";
+
+describe("MyConfidentialContract", function () {
+    async function deploy() {
+        const [owner, alice, bob] = await hre.ethers.getSigners();
+        const contract = await hre.ethers.deployContract("MyContract");
+        await contract.waitForDeployment();
+        const addr = await contract.getAddress();
+        return { contract, owner, alice, bob, addr };
+    }
+
+    it("should deposit encrypted value", async function () {
+        const { contract, owner, addr } = await deploy();
+
+        // 1. Create encrypted input
+        const input = hre.fhevm.createEncryptedInput(addr, owner.address);
+        input.add64(1000n);
+        const { handles, inputProof } = await input.encrypt();
+
+        // 2. Call contract
+        const tx = await contract.deposit(handles[0], inputProof);
+        await tx.wait();
+
+        // 3. Read encrypted result
+        const handle = await contract.balanceOf(owner.address);
+
+        // 4. Decrypt to assert
+        const value = await hre.fhevm.userDecryptEuint(FhevmType.euint64, handle, addr, owner);
+        expect(value).to.equal(1000n);
+    });
+});
+```
+
+## Hardhat fhEVM APIs
+
+```typescript
+// Encrypt inputs
+const input = hre.fhevm.createEncryptedInput(contractAddress, signerAddress);
+input.add8(n);      // euint8
+input.add16(n);     // euint16
+input.add32(n);     // euint32
+input.add64(n);     // euint64 — most common
+input.add128(n);    // euint128
+input.addBool(b);   // ebool
+const { handles, inputProof } = await input.encrypt();
+
+// Decrypt a handle (signer must have FHE.allow() granted in contract)
+// Requires: import { FhevmType } from "@fhevm/hardhat-plugin";
+const v64  = await hre.fhevm.userDecryptEuint(FhevmType.euint64,  handle, contractAddr, signer);
+const v32  = await hre.fhevm.userDecryptEuint(FhevmType.euint32,  handle, contractAddr, signer);
+const v16  = await hre.fhevm.userDecryptEuint(FhevmType.euint16,  handle, contractAddr, signer);
+const v8   = await hre.fhevm.userDecryptEuint(FhevmType.euint8,   handle, contractAddr, signer);
+const flag = await hre.fhevm.userDecryptEbool(handle, contractAddr, signer);
+```
+
+## Transfer Test Pattern
+
+```typescript
+it("should transfer encrypted amount", async function () {
+    const { contract, owner, alice, addr } = await deploy();
+
+    // Mint to owner
+    const mintInput = hre.fhevm.createEncryptedInput(addr, owner.address);
+    mintInput.add64(5000n);
+    const { handles: mHandles, inputProof: mProof } = await mintInput.encrypt();
+    await (await contract.mint(mHandles[0], mProof)).wait();
+
+    // Transfer from owner to alice
+    const txInput = hre.fhevm.createEncryptedInput(addr, owner.address);
+    txInput.add64(1000n);
+    const { handles, inputProof } = await txInput.encrypt();
+    await (await contract.transfer(alice.address, handles[0], inputProof)).wait();
+
+    // Check balances — note: each signer needs their own decrypt call
+    const ownerBal = await hre.fhevm.userDecryptEuint(
+        FhevmType.euint64, await contract.balanceOf(owner.address), addr, owner
+    );
+    const aliceBal = await hre.fhevm.userDecryptEuint(
+        FhevmType.euint64, await contract.balanceOf(alice.address), addr, alice
+    );
+
+    expect(ownerBal).to.equal(4000n);
+    expect(aliceBal).to.equal(1000n);
+});
+```
+
+## Debugging Silent Transfer Failures
+
+If a transfer appears to succeed but balance doesn't change, the `FHE.select` guard silently cancelled it:
+
+```typescript
+// Debug: print sender balance before transfer
+const before = await hre.fhevm.userDecryptEuint(
+    FhevmType.euint64, await contract.balanceOf(sender.address), addr, sender
+);
+console.log("Sender has:", before.toString()); // must be >= transfer amount
+```
+
+## Decryption Callback Test (FHE.requestDecryption)
+
+```typescript
+it("should reveal result after decryption callback", async function () {
+    const { contract, addr } = await deploy();
+    const tx = await contract.requestReveal();
+    await tx.wait();
+
+    // Poll for callback (coprocessor processes asynchronously)
+    let result = 0n;
+    for (let i = 0; i < 30; i++) {
+        result = await contract.publicResult();
+        if (result > 0n) break;
+        await new Promise(r => setTimeout(r, 2000));
+    }
+    expect(result).to.be.gt(0n);
+});
+```
+
+Use `watch_decryption_callback` MCP tool for the full polling script + test pattern.
+
+## Common Test Mistakes
+
+- ❌ Using chai v5 — install `chai@^4.2.0`
+- ❌ Importing `@fhevm/hardhat-plugin` anywhere other than first in hardhat.config.ts
+- ❌ Not calling `.waitForDeployment()` before interacting
+- ❌ Calling `userDecryptEuint` on an unallowed signer — check `FHE.allow(handle, signer.address)` in contract
+- ❌ Asserting `handles[0] === someValue` — handles are bytes32, not values; always decrypt first
+- ❌ Reusing `handles` and `inputProof` from a previous encrypt() call — always regenerate
+- ❌ FHEVM_PRIVATE_KEY not in MCP config — add to env block, not project .env
+
+## Running Tests
+
+```bash
+npx hardhat test                    # Mock mode — fast, no real FHE
+npx hardhat test --network sepolia  # Real FHE coprocessors
+npx hardhat test test/MyToken.test.ts --grep "transfer"  # Specific tests
+```
+
+Use `run_hardhat_tests` MCP tool for test runs with fhEVM-specific failure analysis.

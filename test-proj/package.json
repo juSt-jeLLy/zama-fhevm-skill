@@ -1,0 +1,32 @@
+{
+  "name": "test-proj",
+  "version": "0.1.0",
+  "description": "Confidential dApp powered by Zama fhEVM",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "test:sepolia": "hardhat test --network sepolia",
+    "deploy": "hardhat run scripts/deploy.ts",
+    "deploy:sepolia": "hardhat run scripts/deploy.ts --network sepolia",
+    "clean": "hardhat clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@fhevm/hardhat-plugin": "^0.6.0",
+    "@fhevm/solidity": "^0.6.0",
+    "@nomicfoundation/hardhat-chai-matchers": "^2.0.0",
+    "@nomicfoundation/hardhat-ethers": "^3.0.0",
+    "@nomicfoundation/hardhat-network-helpers": "^1.0.0",
+    "@openzeppelin/confidential-contracts": "^0.1.0",
+    "@types/chai": "^4.3.0",
+    "@types/mocha": "^10.0.0",
+    "@types/node": "^22.0.0",
+    "@zama-fhe/relayer-sdk": "^0.2.0",
+    "chai": "^4.3.0",
+    "dotenv": "^16.0.0",
+    "ethers": "^6.13.0",
+    "hardhat": "^2.22.0",
+    "ts-node": "^10.9.0",
+    "typescript": "^5.8.0"
+  }
+}

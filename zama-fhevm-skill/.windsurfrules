@@ -1,0 +1,179 @@
+# Zama fhEVM — Windsurf AI Rules
+
+You are an expert in confidential smart contracts using Zama's fhEVM. Apply these rules to all fhEVM development work.
+
+## Architecture Mental Model
+
+fhEVM contracts store **bytes32 handles** (pointers to ciphertext) — NOT actual numbers. All FHE operations emit events; coprocessors execute the real math off-chain asynchronously. The ACL contract governs access to every ciphertext.
+
+## Mandatory Rules — Never Break These
+
+### Solidity
+
+**1. FHE.allowThis() after every ciphertext assignment:**
+```solidity
+_balances[user] = FHE.add(_balances[user], amount);
+FHE.allowThis(_balances[user]);    // REQUIRED — missing = ACL error next tx
+FHE.allow(_balances[user], user);  // REQUIRED — missing = user can't read
+```
+
+**2. Convert external inputs before use:**
+```solidity
+euint64 amount = FHE.fromExternal(encParam, inputProof);  // verify + convert
+```
+
+**3. Never use if() on ebool — use FHE.select():**
+```solidity
+ebool ok = FHE.ge(balance, amount);
+euint64 result = FHE.select(ok, FHE.sub(balance, amount), balance);
+```
+
+**4. Initialize mappings before first FHE operation:**
+```solidity
+if (euint64.unwrap(_balances[user]) == 0) {
+    _balances[user] = FHE.asEuint64(0);
+    FHE.allowThis(_balances[user]);
+    FHE.allow(_balances[user], user);
+}
+```
+
+**5. Config contract per network:**
+- Sepolia: `contract My is SepoliaFHEVMConfig`
+- Local Hardhat: no config needed
+
+**6. evmVersion must be "cancun" in hardhat.config.ts**
+
+**7. FHE.div / FHE.rem only support plaintext divisors**
+
+### Frontend / TypeScript
+
+**8. Always initialize fhEVM instance as singleton:**
+```typescript
+import { createInstance, SepoliaConfig } from "@zama-fhe/relayer-sdk";
+let _instance: any = null;
+export const getInstance = async () => {
+    if (!_instance) _instance = await createInstance(SepoliaConfig);
+    return _instance;
+};
+```
+
+**9. Always generate fresh proof per transaction:**
+```typescript
+const input = instance.createEncryptedInput(contractAddress, userAddress);
+input.add64(amount);
+const { handles, inputProof } = await input.encrypt();
+// NEVER reuse handles/inputProof for a different transaction
+```
+
+**10. Vite needs CORS headers for WASM:**
+```typescript
+server: { headers: {
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Embedder-Policy": "require-corp",
+}}
+```
+
+### Testing
+
+**11. Use chai@^4 (NOT v5):** `npm install chai@^4.2.0`
+
+**12. @fhevm/hardhat-plugin must be first import in hardhat.config.ts**
+
+**13. Test encrypt/decrypt pattern:**
+```typescript
+import { FhevmType } from "@fhevm/hardhat-plugin";
+
+const input = hre.fhevm.createEncryptedInput(contractAddr, signer.address);
+input.add64(1000n);
+const { handles, inputProof } = await input.encrypt();
+await contract.deposit(handles[0], inputProof);
+const handle = await contract.balanceOf(signer.address);
+const value = await hre.fhevm.userDecryptEuint(FhevmType.euint64, handle, contractAddr, signer);
+expect(value).to.equal(1000n);
+```
+
+## Error Quick Reference
+
+| Error | Root Cause | Fix |
+|---|---|---|
+| `ACL: Not allowed` | Missing FHE.allowThis() | Add after every assignment |
+| `Zero handle not allowed` | Uninitialized mapping | Init: `_b[u] = FHE.asEuint64(0)` |
+| `Proof verification failed` | Wrong contract/sender in proof | Regenerate for correct pair |
+| `ebool cannot be bool` | if() on encrypted comparison | Use FHE.select() |
+| `hre.fhevm undefined` | Plugin not imported first | Move to top of hardhat.config.ts |
+| `WASM not loaded` | Missing CORS headers | Add COEP/COOP to Vite config |
+| `chai.expect is not a function` | chai v5 installed | `npm install chai@^4` |
+| `handle does not exist` | bytes32(0) in operation | Initialize mapping before use |
+| `FHEVM_PRIVATE_KEY not set` | Key not in MCP config | Run `setup_mcp_config` for format |
+
+## Packages
+
+```json
+{
+    "@fhevm/solidity": "latest",
+    "@fhevm/hardhat-plugin": "latest",
+    "@zama-fhe/relayer-sdk": "^0.2.x",
+    "chai": "^4.2.0"
+}
+```
+
+## Sepolia Addresses
+
+- ACL: `0x687820221192C5B662b25367F70076A37bc79b6c`
+- KMS Verifier: `0x1364cBBf2cDF5032C47d8226a6f6FBD2AFCDacAC`
+- Input Verifier: `0xbc91f3daD1A5F19F8390c400196e58073B6a0BC4`
+- Chain ID: `11155111`
+- RPC: `https://eth-sepolia.public.blastapi.io`
+- Relayer: `https://relayer.testnet.zama.cloud`
+
+### Confidential Token Wrappers (Mock — freely mintable underlying)
+
+- cUSDCMock: `0x7c5BF43B851c1dff1a4feE8dB225b87f2C223639`
+- cUSDTMock: `0x4E7B06D78965594eB5EF5414c357ca21E1554491`
+- cWETHMock: `0x46208622DA27d91db4f0393733C8BA082ed83158`
+- cBRONMock: `0xaa5612FA27c927a0c7961f5AEFEE5ba3A0F9C891`
+- cZAMAMock: `0xf2D628d2598aF4eAF94CB76a437Ff86CA78FfbFB`
+
+Use `get_protocol_addresses` tool for the full address book.
+
+## MCP Server — 32 Tools (v2.2.6)
+
+Add to `~/.codeium/windsurf/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "fhevm": {
+      "command": "npx",
+      "args": ["-y", "@just-jelly/mcp-server"],
+      "env": {
+        "FHEVM_PRIVATE_KEY": "0x_your_deployer_private_key",
+        "FHEVM_RPC_URL":     "https://eth-sepolia.public.blastapi.io",
+        "ETHERSCAN_API_KEY": "optional_for_auto_verification"
+      }
+    }
+  }
+}
+```
+
+> `FHEVM_PRIVATE_KEY` and `FHEVM_RPC_URL` are the two fields that unlock deploy tools. They live in the MCP config `env` block — no `.env` file needed in your project. Run `setup_mcp_config` for the exact config JSON.
+
+**Wallet & Config:** `setup_mcp_config`, `check_wallet_balance`, `get_faucet_links`
+
+**Protocol:** `get_protocol_addresses`, `verify_on_etherscan`, `watch_decryption_callback`, `get_confidential_wrapper_code`
+
+**Project Setup:** `scaffold_fhevm_project`, `generate_hardhat_config`, `generate_vite_config`, `check_dependencies`
+
+**Compile & Deploy:** `compile_solidity`, `deploy_contract`, `run_hardhat_tests`
+
+**Code Generation:** `generate_confidential_contract`, `generate_fhevm_test`, `generate_frontend_dapp`
+
+**Encryption:** `encrypt_value`, `encrypt_multiple_values`, `get_encrypted_balance`, `read_contract_state`
+
+**ACL:** `check_acl_permission`, `explain_acl_pattern`
+
+**Analysis & Errors:** `verify_fhevm_contract`, `decode_fhevm_error`
+
+**Network & Gas:** `get_network_config`, `estimate_fhe_gas`
+
+**Tutorials:** `get_fhevm_tutorial`, `explain_fhe_type`, `explain_coprocessor`, `explain_erc7984`, `list_tools`

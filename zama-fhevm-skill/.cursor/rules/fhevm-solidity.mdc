@@ -1,0 +1,181 @@
+---
+description: Zama fhEVM Solidity patterns — applies to all .sol files in fhEVM projects. Enforces correct imports, ACL patterns, type usage, and contract structure.
+globs: ["**/*.sol"]
+---
+
+# fhEVM Solidity Rules
+
+## Required Boilerplate
+
+Every fhEVM contract MUST start with:
+
+```solidity
+// SPDX-License-Identifier: BSD-3-Clause-Clear
+pragma solidity ^0.8.24;
+
+import { FHE, euint64, euint32, euint8, ebool, eaddress,
+         externalEuint64, externalEuint32, externalEbool }
+    from "@fhevm/solidity/lib/FHE.sol";
+
+// Choose ONE based on deployment target:
+import { SepoliaFHEVMConfig } from "@fhevm/solidity/config/FHEVMConfig.sol";
+// import { ZamaEthereumConfig } from "@fhevm/solidity/config/ZamaConfig.sol";
+
+contract MyContract is SepoliaFHEVMConfig {
+    // ...
+}
+```
+
+## Encrypted Types Cheat Sheet
+
+| Purpose | Type | External Type |
+|---|---|---|
+| Balances, amounts | `euint64` | `externalEuint64` |
+| Small counters | `euint8`, `euint16` | `externalEuint8`, ... |
+| Boolean flags | `ebool` | `externalEbool` |
+| Private addresses | `eaddress` | `externalEaddress` |
+
+## Complete Function Template
+
+```solidity
+function deposit(
+    externalEuint64 encAmount,   // from frontend createEncryptedInput
+    bytes calldata inputProof     // ZK proof — binds to (contractAddress, msg.sender)
+) external {
+    // Step 1: verify and convert
+    euint64 amount = FHE.fromExternal(encAmount, inputProof);
+
+    // Step 2: initialize if first use
+    if (euint64.unwrap(_balances[msg.sender]) == 0) {
+        _balances[msg.sender] = FHE.asEuint64(0);
+        FHE.allowThis(_balances[msg.sender]);
+        FHE.allow(_balances[msg.sender], msg.sender);
+    }
+
+    // Step 3: FHE operation
+    _balances[msg.sender] = FHE.add(_balances[msg.sender], amount);
+
+    // Step 4: ALWAYS re-grant permissions after assignment
+    FHE.allowThis(_balances[msg.sender]);
+    FHE.allow(_balances[msg.sender], msg.sender);
+}
+```
+
+## Conditional Logic (MUST use FHE.select)
+
+```solidity
+// ❌ NEVER — ebool is NOT a Solidity bool
+if (FHE.ge(balance, amount)) { ... }
+
+// ✅ ALWAYS — FHE.select for encrypted branching
+ebool hasEnough = FHE.ge(balance, amount);
+euint64 newBalance = FHE.select(hasEnough, FHE.sub(balance, amount), balance);
+```
+
+## Transfer Pattern
+
+```solidity
+function _transfer(address from, address to, euint64 amount) internal {
+    _ensureInit(from);
+    _ensureInit(to);
+
+    ebool ok = FHE.ge(_balances[from], amount);
+
+    _balances[from] = FHE.select(ok, FHE.sub(_balances[from], amount), _balances[from]);
+    _balances[to]   = FHE.select(ok, FHE.add(_balances[to],   amount), _balances[to]);
+
+    FHE.allowThis(_balances[from]); FHE.allow(_balances[from], from);
+    FHE.allowThis(_balances[to]);   FHE.allow(_balances[to],   to);
+}
+```
+
+## Arithmetic Constraints
+
+```solidity
+FHE.add(a, b)        // ✅ encrypted + encrypted
+FHE.sub(a, b)        // ✅ encrypted - encrypted
+FHE.mul(a, b)        // ✅ encrypted * encrypted
+FHE.div(a, 100)      // ✅ encrypted / PLAINTEXT ONLY
+FHE.rem(a, 1000)     // ✅ encrypted % PLAINTEXT ONLY
+FHE.div(a, b)        // ❌ encrypted divisor NOT supported
+```
+
+## Public Decryption (Async Callback)
+
+```solidity
+// Only when contract needs the plaintext value (auction reveal, vote count, etc.)
+function requestReveal() external {
+    bytes32[] memory handles = new bytes32[](1);
+    handles[0] = euint64.unwrap(_result);
+    FHE.requestDecryption(handles, this.onReveal.selector);
+}
+
+function onReveal(
+    uint256 requestId,
+    bytes memory cleartexts,
+    bytes memory signatures
+) public returns (bool) {
+    FHE.checkSignatures(requestId, cleartexts, signatures);
+    uint64 value = abi.decode(cleartexts, (uint64));
+    publicResult = value;
+    return true;
+}
+```
+
+Use `watch_decryption_callback` MCP tool for the full polling script + test pattern for async callbacks.
+
+## Hardhat Config (Required)
+
+```typescript
+import "@fhevm/hardhat-plugin"; // FIRST import — required
+settings: {
+    evmVersion: "cancun",   // REQUIRED — missing = deployment failure
+    optimizer: { enabled: true, runs: 200 }
+}
+networks: {
+    sepolia: {
+        url: process.env.FHEVM_RPC_URL || "https://eth-sepolia.public.blastapi.io",
+        accounts: process.env.FHEVM_PRIVATE_KEY ? [process.env.FHEVM_PRIVATE_KEY] : []
+    }
+}
+```
+
+> `FHEVM_PRIVATE_KEY` and `FHEVM_RPC_URL` come from the MCP server config `env` block — no `.env` file needed. Run `setup_mcp_config` to get the exact JSON for your AI tool.
+
+## Gas Optimization
+
+- Use `FHE.allowTransient()` instead of `FHE.allow()` for same-tx cross-contract calls (saves ~10k gas)
+- Pack multiple encrypted inputs into one proof call
+- Avoid redundant ACL grants — check if address already has permission first
+- Minimize `FHE.requestDecryption()` — prefer client-side re-encryption for viewing
+
+## ERC-7984 Confidential Token (OpenZeppelin fhevm-contracts)
+
+For production confidential tokens, extend the OpenZeppelin base:
+
+```bash
+npm install fhevm-contracts
+```
+
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { ConfidentialERC20 } from "fhevm-contracts/contracts/token/ERC20/ConfidentialERC20.sol";
+import { SepoliaFHEVMConfig } from "@fhevm/solidity/config/FHEVMConfig.sol";
+
+contract MyToken is SepoliaFHEVMConfig, ConfidentialERC20 {
+    constructor(uint64 initialSupply) ConfidentialERC20("MyToken", "MTK") {
+        _mint(msg.sender, initialSupply);
+    }
+}
+```
+
+Key ERC-7984 interface:
+- `confidentialTransfer(address to, externalEuint64 encAmount, bytes calldata inputProof)` — user submits encrypted amount
+- `confidentialBalanceOf(address)` → `euint64` handle — caller reads own balance via re-encryption
+- Wrap/unwrap: `wrap(uint64 amount)` / `unwrap(euint64 encAmount, ...)` with Gateway callback via `FHE.requestDecryption`
+- PLACEHOLDER events — use `type(uint256).max` sentinel for encrypted transfer amounts
+
+Use `explain_erc7984` MCP tool for the full interface, wrap/unwrap pattern, testing guide, and migration from plain ERC-20.
+Use `generate_confidential_contract({ pattern: "erc7984" })` to generate a complete ERC-7984 token.

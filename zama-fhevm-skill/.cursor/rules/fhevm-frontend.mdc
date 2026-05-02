@@ -1,0 +1,204 @@
+---
+description: Zama fhEVM frontend integration rules — applies to TypeScript/JavaScript source files. Covers SDK initialization, encryption, re-encryption, and React patterns.
+globs: ["src/**/*.{ts,tsx,js,jsx}", "frontend/**/*.{ts,tsx,js,jsx}", "app/**/*.{ts,tsx,js,jsx}"]
+---
+
+# fhEVM Frontend Rules
+
+## Packages
+
+```bash
+npm install @zama-fhe/relayer-sdk ethers
+```
+
+## SDK Singleton (ALWAYS use a singleton — never call createInstance() twice)
+
+```typescript
+// src/fhevm.ts
+import { createInstance, SepoliaConfig, type FhevmInstance } from "@zama-fhe/relayer-sdk";
+
+let _instance: FhevmInstance | null = null;
+
+export async function getInstance(): Promise<FhevmInstance> {
+    if (!_instance) {
+        _instance = await createInstance(SepoliaConfig);
+    }
+    return _instance;
+}
+```
+
+## Vite Config (required for WASM + SharedArrayBuffer)
+
+```typescript
+// vite.config.ts
+export default defineConfig({
+    plugins: [react()],
+    server: {
+        headers: {
+            "Cross-Origin-Opener-Policy": "same-origin",
+            "Cross-Origin-Embedder-Policy": "require-corp",
+        },
+    },
+    optimizeDeps: {
+        exclude: ["@zama-fhe/relayer-sdk"],
+    },
+});
+```
+
+Use `generate_vite_config` MCP tool for a complete ready-to-use vite.config.ts.
+
+## Encrypt a Value (Frontend → Contract)
+
+```typescript
+import { getInstance } from "./fhevm";
+import { BrowserProvider, Contract } from "ethers";
+
+async function encryptAndSend(contractAddress: string, abi: unknown[], amount: bigint) {
+    const provider = new BrowserProvider(window.ethereum);
+    const signer = await provider.getSigner();
+    const userAddress = await signer.getAddress();
+
+    const instance = await getInstance();
+
+    // IMPORTANT: contractAddress and userAddress must exactly match the Solidity call
+    const input = instance.createEncryptedInput(contractAddress, userAddress);
+    input.add64(amount);                         // euint64
+    // input.add32(amount);                      // euint32
+    // input.addBool(true);                      // ebool
+    const { handles, inputProof } = await input.encrypt();
+
+    const contract = new Contract(contractAddress, abi, signer);
+    const tx = await contract.deposit(
+        handles[0],   // externalEuint64 — the encrypted handle
+        inputProof    // bytes — the ZK proof binding handle to (contract, sender)
+    );
+    await tx.wait();
+}
+```
+
+## Pack Multiple Values (Gas Efficient)
+
+```typescript
+const input = instance.createEncryptedInput(contractAddress, userAddress);
+input.add64(amount);    // handles[0] — euint64
+input.add64(fee);       // handles[1] — euint64
+input.addBool(flag);    // handles[2] — ebool
+const { handles, inputProof } = await input.encrypt();
+// One inputProof covers ALL three — pass all to the contract
+```
+
+## Re-encrypt / Read Own Private Value
+
+```typescript
+import { getInstance } from "./fhevm";
+import { BrowserProvider, Contract } from "ethers";
+
+async function readMyBalance(contractAddress: string, abi: unknown[]): Promise<bigint> {
+    const provider = new BrowserProvider(window.ethereum);
+    const signer = await provider.getSigner();
+    const userAddress = await signer.getAddress();
+
+    const instance = await getInstance();
+
+    // Step 1: Generate ephemeral keypair + EIP-712 signature (fresh each read)
+    const { publicKey, privateKey } = instance.generateKeypair();
+    const eip712 = instance.createEIP712(publicKey, contractAddress);
+    const signature = await signer.signTypedData(
+        eip712.domain,
+        { Reencrypt: eip712.types.Reencrypt },
+        eip712.message
+    );
+
+    // Step 2: Get encrypted handle from contract
+    const contract = new Contract(contractAddress, abi, provider);
+    const handle = await contract.balanceOf(userAddress);
+
+    // Step 3: Re-encrypt via KMS Gateway, decrypt locally
+    const balance = await instance.reencrypt(
+        handle,
+        privateKey,
+        publicKey,
+        signature,
+        contractAddress,
+        userAddress
+    );
+
+    return balance;
+}
+```
+
+## React Hook
+
+```typescript
+// src/hooks/useEncryptedBalance.ts
+import { useState, useCallback } from "react";
+import { BrowserProvider, Contract } from "ethers";
+import { getInstance } from "../fhevm";
+
+export function useEncryptedBalance(contractAddress: string, abi: unknown[]) {
+    const [balance, setBalance] = useState<bigint | null>(null);
+    const [loading, setLoading] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+
+    const fetch = useCallback(async () => {
+        setLoading(true);
+        setError(null);
+        try {
+            const provider = new BrowserProvider(window.ethereum);
+            const signer = await provider.getSigner();
+            const userAddress = await signer.getAddress();
+            const instance = await getInstance();
+
+            const { publicKey, privateKey } = instance.generateKeypair();
+            const eip712 = instance.createEIP712(publicKey, contractAddress);
+            const sig = await signer.signTypedData(
+                eip712.domain,
+                { Reencrypt: eip712.types.Reencrypt },
+                eip712.message
+            );
+
+            const contract = new Contract(contractAddress, abi, provider);
+            const handle = await contract.balanceOf(userAddress);
+            const value = await instance.reencrypt(
+                handle, privateKey, publicKey, sig, contractAddress, userAddress
+            );
+            setBalance(value);
+        } catch (e) {
+            setError(String(e));
+        } finally {
+            setLoading(false);
+        }
+    }, [contractAddress, abi]);
+
+    return { balance, loading, error, fetch };
+}
+```
+
+Use `generate_frontend_dapp` MCP tool for a complete React dApp with wallet connection, balance display, and transfer UI.
+
+## Confidential Token Wrappers (Sepolia)
+
+Live deployments you can interact with immediately:
+
+| Symbol | Address |
+|---|---|
+| `cUSDCMock` | `0x7c5BF43B851c1dff1a4feE8dB225b87f2C223639` |
+| `cUSDTMock` | `0x4E7B06D78965594eB5EF5414c357ca21E1554491` |
+| `cWETHMock` | `0x46208622DA27d91db4f0393733C8BA082ed83158` |
+
+Use `get_confidential_wrapper_code` MCP tool for complete TypeScript to mint, wrap, transfer, and re-encrypt balances on any of these.
+
+## Common Mistakes
+
+- ❌ Calling `createInstance()` inside a component render — use singleton
+- ❌ Reusing `inputProof` from a previous transaction — generate fresh each time
+- ❌ Using wrong `contractAddress` in `createEncryptedInput` — must match the deployed contract
+- ❌ Skipping CORS headers in Vite — WASM will fail to load
+- ❌ Not awaiting `input.encrypt()` — it's async
+- ❌ Using the contract address with checksum mismatch — always use `await contract.getAddress()`
+
+## ERC-7984 Frontend
+
+For ERC-7984 tokens (OpenZeppelin fhevm-contracts), the frontend pattern is identical — re-encrypt `confidentialBalanceOf()` the same way as any `euint64` handle. Use `confidentialTransfer` instead of `transfer`.
+
+Use `explain_erc7984({ topic: "wrap-unwrap" })` MCP tool for the wrap/unwrap Gateway callback frontend code.

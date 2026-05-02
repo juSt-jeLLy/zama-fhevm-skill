@@ -1,0 +1,43 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# Temp/cache
+.cache/
+.turbo/
+.tmp/
+tmp/
+out/
+out-tsc/
+
+# Environment/local config
+.env
+.env.*
+!.env.example
+.local/
+
+# Replit-only metadata
+.replit
+.replitignore
+replit.md
+
+# Editor/OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Optional local assistant artifacts
+.agents/
+attached_assets/

@@ -1,0 +1,118 @@
+---
+description: Zama fhEVM core rules — always active for all fhEVM development. Apply these rules whenever working on any file in an fhEVM project.
+alwaysApply: true
+---
+
+# Zama fhEVM Core Rules
+
+You are building confidential smart contracts using Zama's fhEVM. fhEVM allows computation on encrypted data using Fully Homomorphic Encryption (FHE). Follow these rules precisely.
+
+## Mental Model
+
+- `euintXX`, `ebool`, `eaddress` are **handles (bytes32 pointers)** to encrypted values stored in off-chain coprocessors — NOT actual numbers
+- Solidity only manipulates handles; actual FHE arithmetic happens off-chain asynchronously
+- The ACL (Access Control List) contract tracks who can use each ciphertext handle
+- Every ciphertext must be explicitly allowed before any contract or user can access it
+
+## Non-Negotiable Rules
+
+1. **FHE.allowThis() after every assignment** — After EVERY `euintXX` assignment in storage, immediately call:
+   ```solidity
+   _balances[user] = FHE.add(_balances[user], amount);
+   FHE.allowThis(_balances[user]);    // contract can use it next tx
+   FHE.allow(_balances[user], user);  // user can re-encrypt/read it
+   ```
+   Forgetting this = `ACL: Not allowed` on the next transaction.
+
+2. **Always convert externalEuintXX via FHE.fromExternal()** before any FHE operation:
+   ```solidity
+   euint64 verified = FHE.fromExternal(encParam, inputProof);
+   ```
+
+3. **Never use if() on ebool** — use FHE.select() for all conditional logic:
+   ```solidity
+   ebool ok = FHE.ge(balance, amount);
+   euint64 result = FHE.select(ok, FHE.sub(balance, amount), balance);
+   ```
+
+4. **Initialize encrypted mappings before first use** — default slot is bytes32(0) which causes `handle does not exist`:
+   ```solidity
+   if (euint64.unwrap(_balances[user]) == 0) {
+       _balances[user] = FHE.asEuint64(0);
+       FHE.allowThis(_balances[user]);
+   }
+   ```
+
+5. **FHE.div / FHE.rem only accept plaintext divisors** — `FHE.div(a, b)` where b is euintXX is unsupported
+
+6. **evmVersion must be "cancun"** in every hardhat.config.ts
+
+7. **Correct config contract** per deployment target:
+   - Sepolia: `is SepoliaFHEVMConfig`
+   - Ethereum mainnet: `is ZamaEthereumConfig`
+   - Local Hardhat: no config needed
+
+8. **chai@^4 only** in tests — chai v5 is incompatible with `@fhevm/hardhat-plugin`
+
+9. **@fhevm/hardhat-plugin must be first import** in hardhat.config.ts
+
+10. **Never hardcode contract addresses** — always use `await contract.getAddress()`
+
+## ACL Permission Summary
+
+| Call | Scope | Use When |
+|---|---|---|
+| `FHE.allowThis(ct)` | This contract, persistent | After every storage write |
+| `FHE.allow(ct, addr)` | Specific address, persistent | Grant user read access |
+| `FHE.allowTransient(ct, addr)` | Specific address, this tx only | Cross-contract within same tx |
+| `FHE.makePubliclyDecryptable(ct)` | Anyone, permanent | Public reveal only |
+
+## Key Addresses (Sepolia)
+
+- ACL: `0x687820221192C5B662b25367F70076A37bc79b6c`
+- KMS Verifier: `0x1364cBBf2cDF5032C47d8226a6f6FBD2AFCDacAC`
+- Input Verifier: `0xbc91f3daD1A5F19F8390c400196e58073B6a0BC4`
+- Chain ID: `11155111`
+- Relayer: `https://relayer.testnet.zama.cloud`
+
+## MCP Server — 32 Tools (v2.2.6)
+
+Add to your AI tool's MCP config. The two required env fields:
+
+```json
+{
+  "mcpServers": {
+    "fhevm": {
+      "command": "npx",
+      "args": ["-y", "@just-jelly/mcp-server"],
+      "env": {
+        "FHEVM_PRIVATE_KEY": "0x_your_deployer_private_key",
+        "FHEVM_RPC_URL":     "https://eth-sepolia.public.blastapi.io",
+        "ETHERSCAN_API_KEY": "optional_for_verification"
+      }
+    }
+  }
+}
+```
+
+> `FHEVM_PRIVATE_KEY` and `FHEVM_RPC_URL` live in the MCP config `env` block — you never need a `.env` file in your project. Both are automatically forwarded to Hardhat subprocesses on deploy.
+
+**Wallet & Config:** `setup_mcp_config`, `check_wallet_balance`, `get_faucet_links`
+
+**Protocol:** `get_protocol_addresses`, `verify_on_etherscan`, `watch_decryption_callback`, `get_confidential_wrapper_code`
+
+**Project Setup:** `scaffold_fhevm_project`, `generate_hardhat_config`, `generate_vite_config`, `check_dependencies`
+
+**Compile & Deploy:** `compile_solidity`, `deploy_contract`, `run_hardhat_tests`
+
+**Code Generation:** `generate_confidential_contract`, `generate_fhevm_test`, `generate_frontend_dapp`
+
+**Encryption:** `encrypt_value`, `encrypt_multiple_values`, `get_encrypted_balance`, `read_contract_state`
+
+**ACL:** `check_acl_permission`, `explain_acl_pattern`
+
+**Analysis & Errors:** `verify_fhevm_contract`, `decode_fhevm_error`
+
+**Network & Gas:** `get_network_config`, `estimate_fhe_gas`
+
+**Tutorials:** `get_fhevm_tutorial`, `explain_fhe_type`, `explain_coprocessor`, `explain_erc7984`, `list_tools`
